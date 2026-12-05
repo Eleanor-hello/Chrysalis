@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "graph": {
+    "direct_synset_energy": 1.0,
+    "parent_synset_energy": 0.62,
+    "exact_match_energy": 1.0,
+    "category_plant_energy": 0.84
+  },
+  "task_scoring": {
+    "weights": {
+      "energy": 0.6,
+      "tone": 0.4
+    },
+    "min_score": 0.88,
+    "wup_fallback_energy_below": 0.5,
+    "wup_min": 0.65,
+    "wup_energy_factor": 0.75,
+    "path_max_distance": 3,
+    "path_decay": 0.6,
+    "strong_semantic": {
+      "min_energy": 0.9,
+      "min_score": 0.9,
+      "min_shared_features": 1,
+      "alternative_min_energy": 0.95,
+      "alternative_min_tone": 0.7
+    }
+  },
+  "task_features": {
+    "min_shared": 2,
+    "min_jaccard": 0.3,
+    "cross_action_min_shared": 3,
+    "cross_action_min_jaccard": 0.4,
+    "problem_min_shared": 3,
+    "problem_min_jaccard": 0.65
+  },
+  "fact_scoring": {
+    "weights": {
+      "energy": 0.6,
+      "tone": 0.4
+    },
+    "direct_weights": {
+      "energy": 0.85,
+      "tone": 0.15
+    },
+    "direct_weak_weights": {
+      "energy": 0.7,
+      "tone": 0.3
+    },
+    "direct_strong_energy": 0.8,
+    "direct_tone_floor": 0.4,
+    "taxonomy_trigger_energy": 0.68
+  },
+  "fact_recall": {
+    "min_energy": 0.56,
+    "min_score": 0.48,
+    "min_score_direct": 0.45
+  },
+  "taxonomy": {
+    "distance_decay": 0.7,
+    "min_related_wup": 0.68,
+    "related_cap": 0.75,
+    "short_path_max_distance": 3,
+    "short_path_base": 0.42,
+    "short_path_wup_factor": 0.4,
+    "long_path_max_distance": 5,
+    "long_path_min_wup": 0.8,
+    "long_path_cap": 0.62,
+    "long_path_base": 0.35,
+    "long_path_wup_factor": 0.34
+  },
+  "ontology": {
+    "plant_max_hops": 3
+  }
+}
