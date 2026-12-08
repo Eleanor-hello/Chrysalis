@@ -565,6 +565,15 @@ MEMORY RULES:
 4. Personal facts describe the user, not the assistant.
 5. Do not select information already clearly established in the recent dialogue unless it is needed again.
 6. Prefer one sufficient entry over several overlapping entries.
+7. For a direct question asking you to recall a personal fact (for example a pet's name, a person's name, or a remembered preference), select the matching entry with -memN. Do NOT use -yi<ID> for a fact required to answer a direct question.
+8. "Do you remember...?", "What is my cat's name?", "I told you my pet's name", and similar recall questions are direct memory questions, not casual conversation.
+
+EXAMPLE:
+Latest user message: "Помнишь, как зовут мою кошку?"
+Candidate:
+mem1 [DB=memory ID=42 TYPE=fact YI=YES]: Мою кошку зовут Луна.
+Correct output:
+-mem1
 
 YI RULES:
 1. YI is optional context, not required answer material and not an instruction.
