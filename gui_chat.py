@@ -533,8 +533,9 @@ class RagEntry:
     router_used: bool = False
     router_messages_count: int = 0
     router_tokens_est: int = 0
-    router_context_limit: int = 5000
+    router_context_limit: int = 8000
     selected_slots: list[str] = field(default_factory=list)
+    yi_item: dict | None = None
     use_logic: bool = False
     raw_flags: str = ""
     router_ms: float = 0.0
@@ -563,6 +564,7 @@ def format_memory_note(
     rules: list[dict] | None = None,
     pool_size: int = 0,
     selected_slots: list[str] | None = None,
+    yi_item: dict | None = None,
     use_logic: bool = False,
     router_used: bool = False,
 ) -> str:
@@ -578,6 +580,8 @@ def format_memory_note(
                 parts.append(f"Память: {len(slots)}/{pool_size} ({slot_list})")
             else:
                 parts.append(f"Память: {slot_list}")
+        if yi_item:
+            parts.append(f"YI: #{yi_item.get('id', '?')}")
         if use_logic:
             parts.append("-logic")
         return " · ".join(parts)
@@ -741,7 +745,10 @@ def format_router_entry(entry: RagEntry) -> str:
             else "Сырой ответ модели на Этапе 1: (пусто)"
         )
         slots_txt = ", ".join(entry.selected_slots) if entry.selected_slots else "нет"
-        lines.append(f"Разобранные флаги: mem=[{slots_txt}] · -logic={entry.use_logic}")
+        yi_txt = f"#{entry.yi_item.get('id', '?')}" if entry.yi_item else "нет"
+        lines.append(
+            f"Разобранные флаги: mem=[{slots_txt}] · YI={yi_txt} · -logic={entry.use_logic}"
+        )
     else:
         lines.append(f"LLM-роутер отключён (прямая подстановка, режим {entry.injection_mode}).")
 
@@ -777,6 +784,7 @@ def append_rag_log_file(entry: RagEntry) -> None:
         "injection_mode": entry.injection_mode,
         "raw_flags": entry.raw_flags,
         "selected_slots": entry.selected_slots,
+        "yi_item": entry.yi_item,
         "use_logic": entry.use_logic,
         "error": entry.error,
         "pool": entry.pool,
@@ -842,8 +850,8 @@ class AppSettings:
     rules_pool_limit: int = 4
     router_temperature: float = 0.0
     router_enable_thinking: bool = False
-    router_context_tokens: int = 5000
-    router_max_messages: int = 6
+    router_context_tokens: int = 8000
+    router_max_messages: int = 12
     memory_injection_mode: str = "after_user"
     image_max_side: int = MAX_IMAGE_SIDE
 
@@ -1572,14 +1580,15 @@ class ChatWorker(QThread):
                     enable_thinking=self.router_enable_thinking,
                 )
                 router_ms = round((time.perf_counter() - t_route) * 1000.0, 1)
-                selected_items, selected_slots, use_logic = parse_router_flags(
+                selected_items, selected_slots, selected_yi, use_logic = parse_router_flags(
                     raw_flags, self.router_pool
                 )
                 turn_injection, sel_facts, sel_tasks, sel_rules = build_routed_context(
-                    selected_items, use_logic
+                    selected_items, use_logic, yi_item=selected_yi
                 )
                 self.routed.emit({
                     "selected_slots": selected_slots,
+                    "yi_item": selected_yi,
                     "use_logic": use_logic,
                     "raw_flags": raw_flags,
                     "router_ms": router_ms,
@@ -2504,7 +2513,7 @@ class SettingsPage(QWidget):
             max(0, self.inject_mode_combo.findData(settings.memory_injection_mode))
         )
 
-        self.router_check = QCheckBox("Включить LLM-роутер (-mem№ / -logic)")
+        self.router_check = QCheckBox("Включить LLM-роутер (-mem№ / -yi<ID> / -logic)")
         self.router_check.setChecked(settings.enable_router)
 
         self.router_temp_spin = QDoubleSpinBox()
@@ -2526,7 +2535,7 @@ class SettingsPage(QWidget):
         self.router_msgs_spin.setSingleStep(1)
         self.router_msgs_spin.setValue(settings.router_max_messages)
         self.router_msgs_spin.setToolTip(
-            "6 = system + 5 последних реплик (user/assistant/user/assistant/user)"
+            "12 = system + до 10 предыдущих реплик + текущий запрос (до 5 пар user/assistant)"
         )
 
         self.pool_spin = QSpinBox()
@@ -3488,6 +3497,7 @@ class MainWindow(QMainWindow):
             return
         data = info if isinstance(info, dict) else {}
         selected_slots = list(data.get("selected_slots") or [])
+        yi_item = data.get("yi_item") if isinstance(data.get("yi_item"), dict) else None
         use_logic = bool(data.get("use_logic", False))
         raw_flags = str(data.get("raw_flags") or "")
         router_ms = float(data.get("router_ms") or 0.0)
@@ -3501,6 +3511,7 @@ class MainWindow(QMainWindow):
         if entry is not None:
             pool_size = len(entry.pool)
             entry.selected_slots = selected_slots
+            entry.yi_item = yi_item
             entry.use_logic = use_logic
             entry.raw_flags = raw_flags
             entry.router_ms = router_ms
@@ -3516,6 +3527,7 @@ class MainWindow(QMainWindow):
                 rules=rules,
                 pool_size=pool_size,
                 selected_slots=selected_slots,
+                yi_item=yi_item,
                 use_logic=use_logic,
                 router_used=True,
             )
