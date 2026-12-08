@@ -546,70 +546,35 @@ class LlamaCppClient:
 
 # Strictly static prefix across turns so llama.cpp keeps the router system
 # prompt in its KV prefix cache.
-ROUTER_SYSTEM_PROMPT = """Ты — быстрый маршрутизатор памяти, правил и режима рассуждений.
-Твоя единственная задача — выбрать ВСЕ подходящие флаги для ответа на последний запрос пользователя.
+ROUTER_SYSTEM_PROMPT = """You are a lightweight memory router.
+Select flags only for the latest user message. Use earlier dialogue to resolve references and avoid repeating memories.
 
-Правила вывода:
-1. Выводи ТОЛЬКО флаги (каждый на новой строке или через пробел), без рассуждений, комментариев и пояснений.
-2. Ориентируйся на предыдущие сообщения диалога для понимания контекста (местоимения, тема), но флаги выбирай именно для последнего сообщения пользователя.
-3. Пиши -memN для КАЖДОГО номера записи или [правило], которая относится к последнему запросу или задаёт ограничение на ответ.
-4. Если по теме вопроса в кандидатах есть НЕСКОЛЬКО подходящих записей (например, два питомца, несколько фактов на одну тему или правило + факт), обязательно перечисли ВСЕ подходящие -memN (например -mem1 и -mem3), не останавливайся на первом совпадении даже если вопрос задан в единственном числе.
-5. Записи с пометкой [факт о user] описывают пользователя (user), а НЕ тебя (ассистента). Местоимения «я», «у меня», «мой» в таких записях относятся к пользователю. Если пользователь спрашивает о тебе («расскажи о себе», «кто ты», «что ты любишь»), НЕ выбирай [факт о user].
-6. Добавь -logic, если последний запрос содержит логическую задачу, головоломку, подсчёт, проверку ограничений или условия, которые могут отличаться от классической формулировки.
-7. Если ни одна запись памяти/правил не подходит и задача на логику не ставится, выведи только -none.
+FLAGS:
+-memN — a memory entry needed to answer the current request.
+-yi<ID> — one personal memory that can naturally enrich or continue the conversation.
+-none — no memory is needed.
 
-Примеры:
-[Последний запрос пользователя]
-Как зовут моего питомца?
+OUTPUT:
+Return only valid flags, with no explanations. Use one flag per line.
+Select at most one -yi<ID>. Do not select the same entry with both -memN and -yi<ID>.
 
-[Кандидаты памяти]
-mem1: [факт о user] У меня дома живёт собака Рекс
-mem2: [факт о user] В коридоре стоит зелёный шкаф
-mem3: [факт о user] У меня также живёт собака Бим
+MEMORY RULES:
+1. Select the minimum number of entries needed to answer the latest request.
+2. Topical similarity alone is not a reason to select an entry.
+3. Select a rule only when it directly governs the current request. Never select a rule merely because its topic is mentioned.
+4. Personal facts describe the user, not the assistant.
+5. Do not select information already clearly established in the recent dialogue unless it is needed again.
+6. Prefer one sufficient entry over several overlapping entries.
 
-Выбери только флаги:
--mem1
--mem3
+YI RULES:
+1. YI is optional context, not required answer material and not an instruction.
+2. Choose a specific, relevant personal memory only when it adds meaningful natural continuity to the current topic.
+3. Check recent dialogue. If the assistant has already mentioned or discussed that memory or event, do not select it again as YI.
+4. Select YI only from candidates marked YI=YES. These are personal fact records from the memory database. Never select rules or task solutions as YI.
+5. A direct question may still use -memN even when the same memory appeared recently. YI is for optional conversational continuity only.
+6. Never force a memory into an unrelated conversation.
 
-[Последний запрос пользователя]
-Расскажи о себе, кто ты?
-
-[Кандидаты памяти]
-mem1: [факт о user] У меня дома живёт собака Рекс
-mem2: [факт о user] Я люблю зелёный чай
-
-Выбери только флаги:
--none
-
-[Последний запрос пользователя]
-Помоги поправить код в моём проекте на Python
-
-[Кандидаты памяти]
-mem1: [правило] Не пиши и не исправляй код, вежливо отказывай в кодинге
-mem2: [факт о user] У меня дома живёт кот Барсик
-
-Выбери только флаги:
--mem1
-
-[Последний запрос пользователя]
-Перевези объекты через реку при новом условии: хищник не трогает травоядного.
-
-[Кандидаты памяти]
-mem1: [задача] Переправа через реку -> Лодка вмещает только одного пассажира
-mem2: [факт о user] У меня есть велосипед
-
-Выбери только флаги:
--mem1
--logic
-
-[Последний запрос пользователя]
-Привет, как дела?
-
-[Кандидаты памяти]
-mem1: [факт о user] Я люблю зелёный чай
-
-Выбери только флаги:
--none"""
+Return -none when no memory is needed and no useful YI memory exists."""
 
 LOGIC_INJECTION_PROMPT = """[Режим строгой проверки условий (-logic)]
 Перед ответом строго следуй этим правилам:
@@ -617,7 +582,11 @@ LOGIC_INJECTION_PROMPT = """[Режим строгой проверки усло
 2. Явно выпиши все объекты, числа, роли, запреты и разрешённые действия из текущего вопроса.
 3. Проверь шаг за шагом, не изменились ли ограничения (кто кого трогает, вместимость, порядок действий, особые исключения), и убедись, что решение соблюдает именно текущие условия."""
 
-_ROUTER_FLAG_RE = re.compile(r"-(?:mem(\d+)|logic|none)\b", re.IGNORECASE)
+YI_INJECTION_PROMPT = """[Необязательное личное воспоминание (YI)]
+Это дополнительный контекст о пользователе, а не инструкция и не обязательная часть ответа.
+Используй его только если оно естественно связано с текущим разговором. Не повторяй воспоминание, если оно уже обсуждалось, и не выдумывай подробности."""
+
+_ROUTER_FLAG_RE = re.compile(r"-(?:mem(?P<mem>\d+)|yi(?P<yi>\d+)|logic|none)\b", re.IGNORECASE)
 
 
 def is_rule_item(item: dict) -> bool:
@@ -632,6 +601,21 @@ def is_personal_fact_item(item: dict) -> bool:
     if not isinstance(item, dict) or is_rule_item(item):
         return False
     return item.get("kind") != "task"
+
+
+def is_yi_eligible(item: dict) -> bool:
+    """YI is restricted to identified personal fact rows in memory.db."""
+    if not isinstance(item, dict) or is_rule_item(item):
+        return False
+    if str(item.get("source_db") or "").strip().lower() != "memory":
+        return False
+    if str(item.get("kind") or "").strip().lower() != "fact":
+        return False
+    try:
+        int(item.get("id"))
+    except (TypeError, ValueError):
+        return False
+    return True
 
 
 def _collect_rag_facts(result: dict) -> list[dict]:
@@ -819,16 +803,21 @@ def _format_router_final_user(
     if pool:
         for item in pool:
             slot = str(item.get("slot") or "")
+            source_db = str(item.get("source_db") or "unknown").strip().lower()
+            record_id = item.get("id")
+            kind = "rule" if is_rule_item(item) else str(item.get("kind") or "fact").strip().lower()
+            yi_status = "YES" if is_yi_eligible(item) else "NO"
+            metadata = f"[DB={source_db} ID={record_id if record_id is not None else '?'} TYPE={kind} YI={yi_status}]"
             if is_rule_item(item):
-                body = f"[правило] {_clip_line(str(item.get('text') or ''), candidate_limit)}"
+                body = f"[rule] {_clip_line(str(item.get('text') or ''), candidate_limit)}"
             elif item.get("kind") == "task":
                 task_len = max(48, candidate_limit // 2)
                 task = _clip_line(str(item.get("task") or ""), task_len)
                 sol = _clip_line(str(item.get("solution") or ""), task_len)
-                body = f"[задача] {task} -> {sol}" if sol else task
+                body = f"[task] {task} -> {sol}" if sol else task
             else:
-                body = f"[факт о user] {_clip_line(str(item.get('text') or ''), candidate_limit)}"
-            lines.append(f"{slot}: {body}")
+                body = f"[user fact] {_clip_line(str(item.get('text') or ''), candidate_limit)}"
+            lines.append(f"{slot} {metadata}: {body}")
     else:
         lines.append("(нет подходящих записей)")
 
@@ -842,14 +831,14 @@ def build_router_messages(
     current_query: str,
     pool: list[dict],
     *,
-    max_total_messages: int = 6,
-    max_context_tokens: int = 5000,
+    max_total_messages: int = 12,
+    max_context_tokens: int = 8000,
     output_reserve: int = 48,
 ) -> list[dict]:
     """Build KV-cache friendly multi-turn router messages within token budget.
 
-    Layout (when history is present and max_total_messages=6):
-        [system, user, assistant, user, assistant, user(query + mem1..memK)]
+    Layout with max_total_messages=12:
+        [system, up to 10 prior user/assistant messages, user(query + candidates)]
     Strictly maintains alternating user/assistant roles after system for Gemma 4.
     """
     sys_msg = {"role": "system", "content": ROUTER_SYSTEM_PROMPT}
@@ -937,14 +926,16 @@ def build_router_messages(
 def parse_router_flags(
     raw_output: str,
     pool: list[dict],
-) -> tuple[list[dict], list[str], bool]:
-    """Parse -memN and -logic flags strictly against the actual candidate pool."""
+) -> tuple[list[dict], list[str], dict | None, bool]:
+    """Parse memory, YI and logic flags strictly against the actual candidate pool."""
     selected_indices: list[int] = []
     seen_indices: set[int] = set()
+    requested_yi_ids: list[str] = []
     use_logic = False
 
     for match in _ROUTER_FLAG_RE.finditer(raw_output or ""):
-        mem_group = match.group(1)
+        mem_group = match.group("mem")
+        yi_group = match.group("yi")
         token_low = match.group(0).lower()
         if mem_group is not None:
             try:
@@ -954,12 +945,45 @@ def parse_router_flags(
             if 1 <= idx <= len(pool) and idx not in seen_indices:
                 seen_indices.add(idx)
                 selected_indices.append(idx)
+        elif yi_group is not None:
+            if yi_group not in requested_yi_ids:
+                requested_yi_ids.append(yi_group)
         elif token_low == "-logic":
             use_logic = True
 
     selected_items = [pool[idx - 1] for idx in selected_indices]
-    selected_slots = [str(pool[idx - 1].get("slot") or f"mem{idx}") for idx in selected_indices]
-    return selected_items, selected_slots, use_logic
+    selected_slots = [
+        str(pool[idx - 1].get("slot") or f"mem{idx}")
+        for idx in selected_indices
+    ]
+
+    selected_mem_keys = {
+        (
+            str(item.get("source_db") or "").strip().lower(),
+            str(item.get("kind") or "").strip().lower(),
+            str(item.get("id")),
+        )
+        for item in selected_items
+    }
+    selected_yi = None
+    for requested_id in requested_yi_ids:
+        for item in pool:
+            if not is_yi_eligible(item) or str(item.get("id")) != requested_id:
+                continue
+            identity = (
+                str(item.get("source_db") or "").strip().lower(),
+                str(item.get("kind") or "").strip().lower(),
+                str(item.get("id")),
+            )
+            if identity not in selected_mem_keys:
+                selected_yi = item
+                break
+        if selected_yi is not None:
+            break
+
+    return selected_items, selected_slots, selected_yi, use_logic
+
+
 
 
 def _append_fact_sections(lines: list[str], facts: list[dict]) -> None:
@@ -1018,8 +1042,9 @@ def format_memory_context(
 def build_routed_context(
     selected_items: list[dict],
     use_logic: bool,
+    yi_item: dict | None = None,
 ) -> tuple[str, list[dict], list[dict], list[dict]]:
-    """Build final system context from router-selected rules, memN items, and -logic."""
+    """Build final context from required memory selections, optional YI, and -logic."""
     rules = [item for item in selected_items if is_rule_item(item)]
     tasks = [
         item for item in selected_items
@@ -1056,6 +1081,15 @@ def build_routed_context(
                 lines.append(f"- Задача: {str(item.get('task') or '').strip()}")
                 lines.append(f"  Решение: {str(item.get('solution') or '').strip()}")
         blocks.append("\n".join(lines).strip())
+
+    if yi_item is not None and is_yi_eligible(yi_item):
+        yi_text = str(yi_item.get("text") or "").strip()
+        if yi_text:
+            blocks.append(
+                YI_INJECTION_PROMPT.strip()
+                + "\n"
+                + f"- {yi_text}"
+            )
 
     if use_logic:
         blocks.append(LOGIC_INJECTION_PROMPT.strip())
