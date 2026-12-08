@@ -551,7 +551,7 @@ Select flags only for the latest user message. Use earlier dialogue to resolve r
 
 FLAGS:
 -memN — a memory entry needed to answer the current request.
--yi<ID> — one personal memory that can naturally enrich or continue the conversation.
+-yi<ID> — one personal memory that can naturally enrich or continue the conversation. Example: ID=42 is written as -yi42 (digits only, no angle brackets).
 -none — no memory is needed.
 
 OUTPUT:
