@@ -578,6 +578,14 @@ mem2 [DB=memory ID=43 TYPE=fact]: Кошка пролила кофе.
 Correct output:
 -mem1
 
+EXAMPLE 2:
+Latest request: "Как меня зовут?"
+Candidates:
+mem1 [DB=memory ID=42 TYPE=fact]: Мою кошку зовут Луна.
+mem2 [DB=memory ID=43 TYPE=fact]: Меня зовут Алекс.
+Correct output:
+-mem2
+
 Return -none only when the candidate list contains no relevant answer or useful record.
 """
 
@@ -751,11 +759,11 @@ def collect_router_pool(
     limit: int = 10,
     rules_limit: int = 4,
 ) -> list[dict]:
-    """Backward-compatible combined view; new routing code should use collect_router_pools."""
-    rule_pool, memory_pool = collect_router_pools(
+    """Compatibility wrapper returning only the personal-memory pool."""
+    _, memory_pool = collect_router_pools(
         result, limit=limit, rules_limit=rules_limit
     )
-    return [*rule_pool, *memory_pool]
+    return memory_pool
 
 
 def _extract_plain_text(content) -> str:
