@@ -573,8 +573,8 @@ SELECTION RULES:
 EXAMPLE:
 Latest request: "Помнишь, как зовут мою кошку?"
 Candidates:
-mem1 [DB=memory ID=1 TYPE=fact]: Мою кошку зовут Жужа.
-mem2 [DB=memory ID=7 TYPE=fact]: Кошка пролила кофе.
+mem1 [DB=memory ID=42 TYPE=fact]: Мою кошку зовут Луна.
+mem2 [DB=memory ID=43 TYPE=fact]: Кошка пролила кофе.
 Correct output:
 -mem1
 
@@ -800,12 +800,13 @@ def _format_router_final_user(
     *,
     query_limit: int = 2400,
     candidate_limit: int = 240,
+    candidate_title: str = "Кандидаты памяти",
 ) -> str:
     lines: list[str] = [
         "[Последний запрос пользователя]",
         _clip_line(current_query, query_limit),
         "",
-        "[Кандидаты памяти]",
+        candidate_title,
     ]
     if pool:
         for item in pool:
@@ -841,6 +842,7 @@ def build_router_messages(
     max_context_tokens: int = 8000,
     output_reserve: int = 48,
     system_prompt: str = MEMORY_ROUTER_SYSTEM_PROMPT,
+    candidate_title: str = "Кандидаты памяти",
 ) -> list[dict]:
     """Build KV-cache friendly multi-turn router messages within token budget.
 
@@ -861,6 +863,7 @@ def build_router_messages(
         active_pool,
         query_limit=query_cap,
         candidate_limit=cand_cap,
+        candidate_title=candidate_title,
     )
     while (6 + estimate_text_tokens(final_user_text)) > remaining_budget:
         if cand_cap > 90:
@@ -878,6 +881,7 @@ def build_router_messages(
             active_pool,
             query_limit=query_cap,
             candidate_limit=cand_cap,
+            candidate_title=candidate_title,
         )
 
     history_budget = max(0, remaining_budget - (6 + estimate_text_tokens(final_user_text)))
