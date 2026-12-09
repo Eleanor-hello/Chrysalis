@@ -3392,6 +3392,7 @@ class MainWindow(QMainWindow):
                 max_context_tokens=self.settings.router_context_tokens,
                 output_reserve=output_reserve,
                 system_prompt=RULE_ROUTER_SYSTEM_PROMPT,
+                candidate_title="Кандидаты правил",
             )
             memory_router_messages = build_router_messages(
                 self._messages,
@@ -3472,6 +3473,7 @@ class MainWindow(QMainWindow):
                 max_context_tokens=self.settings.router_context_tokens,
                 output_reserve=output_reserve,
                 system_prompt=RULE_ROUTER_SYSTEM_PROMPT,
+                candidate_title="Кандидаты правил",
             )
             memory_router_messages = build_router_messages(
                 self._messages,
@@ -3533,7 +3535,8 @@ class MainWindow(QMainWindow):
             facts=facts,
             tasks=tasks,
             rules=rules,
-            pool=pool,
+            pool=memory_pool,
+            rule_pool=rule_pool,
             router_used=False,
             injection_mode=self.settings.memory_injection_mode,
             context=context,
