@@ -73,25 +73,25 @@ from PySide6.QtWidgets import (
 
 from llama_client import (
     DEFAULT_SYSTEM_PROMPT,
-    LOGIC_INJECTION_PROMPT,
     LlamaCppCancelled,
     LlamaCppClient,
     LlamaCppError,
     LlamaSettings,
-    ROUTER_SYSTEM_PROMPT,
+    RULE_ROUTER_SYSTEM_PROMPT,
     StreamEvent,
     build_routed_context,
     build_router_messages,
     build_user_content,
     check_health,
-    collect_router_pool,
+    collect_router_pools,
     estimate_messages_tokens,
     estimate_text_tokens,
     format_memory_context,
     is_rule_item,
     list_models,
     normalize_base_url,
-    parse_router_flags,
+    parse_memory_router_flags,
+    parse_rule_router_flags,
 )
 
 APP_NAME = "Llama.cpp Chat"
@@ -530,20 +530,29 @@ class RagEntry:
     tasks: list[dict] = field(default_factory=list)
     rules: list[dict] = field(default_factory=list)
     pool: list[dict] = field(default_factory=list)
+    rule_pool: list[dict] = field(default_factory=list)
     router_used: bool = False
     router_messages_count: int = 0
     router_tokens_est: int = 0
-    router_context_limit: int = 5000
+    router_context_limit: int = 8000
+    rule_router_messages_count: int = 0
+    memory_router_messages_count: int = 0
+    rule_router_tokens_est: int = 0
+    memory_router_tokens_est: int = 0
     selected_slots: list[str] = field(default_factory=list)
+    selected_rule_slots: list[str] = field(default_factory=list)
     use_logic: bool = False
     raw_flags: str = ""
+    raw_rule_flags: str = ""
     router_ms: float = 0.0
+    rule_router_ms: float = 0.0
     injection_mode: str = "after_user"
     context: str = ""
     embeddings: str = ""
     error: str = ""
     agent_result: dict = field(default_factory=dict)
     router_messages: list[dict] = field(default_factory=list)
+    rule_router_messages: list[dict] = field(default_factory=list)
     final_messages: list[dict] = field(default_factory=list)
 
 
@@ -562,20 +571,25 @@ def format_memory_note(
     *,
     rules: list[dict] | None = None,
     pool_size: int = 0,
+    rule_pool_size: int = 0,
     selected_slots: list[str] | None = None,
+    selected_rule_slots: list[str] | None = None,
     use_logic: bool = False,
     router_used: bool = False,
 ) -> str:
     rules_list = rules or []
     if router_used:
         parts: list[str] = []
-        slots = selected_slots or []
-        if rules_list:
+        memory_slots = selected_slots or []
+        rule_slots = selected_rule_slots or []
+        if rule_slots:
+            parts.append(f"Правила: {len(rule_slots)}/{rule_pool_size} ({', '.join(rule_slots)})")
+        elif rules_list:
             parts.append(f"Правила: {len(rules_list)}")
-        if slots:
-            slot_list = ", ".join(slots)
+        if memory_slots:
+            slot_list = ", ".join(memory_slots)
             if pool_size > 0:
-                parts.append(f"Память: {len(slots)}/{pool_size} ({slot_list})")
+                parts.append(f"Память: {len(memory_slots)}/{pool_size} ({slot_list})")
             else:
                 parts.append(f"Память: {slot_list}")
         if use_logic:
@@ -676,24 +690,33 @@ def format_agent_entry(entry: RagEntry) -> str:
         lines.append("  (нет)")
 
     lines.append("")
-    lines.append(f"Пул кандидатов для роутера (router_pool: {len(entry.pool)}):")
-    if entry.pool:
-        for item in entry.pool:
-            slot = item.get("slot") or "mem?"
-            if is_rule_item(item):
-                tag = "rule"
-                trig = str(item.get("triggers") or "").strip()
-            else:
-                tag = f"general | {item.get('kind', 'fact')}"
-                trig = ""
-            lines.append(
-                f"  {slot} [{tag}]: "
-                f"{item.get('text', '').strip()}{_score_suffix(item)}"
-            )
-            if trig:
-                lines.append(f"      триггеры (скрыты от модели): {trig}")
-    else:
-        lines.append("  (пусто)")
+    for pool_title, candidate_pool in (
+        ("Кандидаты Rule Router", entry.rule_pool),
+        ("Кандидаты Memory Router", entry.pool),
+    ):
+        lines.append(f"{pool_title} ({len(candidate_pool)}):")
+        if candidate_pool:
+            for item in candidate_pool:
+                slot = item.get("slot") or "?"
+                if is_rule_item(item):
+                    tag = "rule"
+                    body = str(item.get("text") or "").strip()
+                    trig = str(item.get("triggers") or "").strip()
+                else:
+                    tag = f"general | {item.get('kind', 'fact')}"
+                    if item.get("kind") == "task":
+                        body = (
+                            f"{item.get('task', '').strip()} -> "
+                            f"{item.get('solution', '').strip()}"
+                        )
+                    else:
+                        body = str(item.get("text") or "").strip()
+                    trig = ""
+                lines.append(f"  {slot} [{tag}]: {body}{_score_suffix(item)}")
+                if trig:
+                    lines.append(f"      триггеры (скрыты от модели): {trig}")
+        else:
+            lines.append("  (пусто)")
 
     # Include trace candidates if agent.py returned include_trace=True
     seg_results = res.get("segment_results") or []
@@ -708,7 +731,8 @@ def format_agent_entry(entry: RagEntry) -> str:
         lines.append("")
         lines.append(f"Трассировка кандидатов-фактов ({len(eval_facts)}):")
         for cand in eval_facts[:25]:
-            status = "ACCEPT" if cand.get("accepted") else f"REJECT({cand.get('rejection_reason') or 'filtered'})"
+            accepted = bool(cand.get("recalled", cand.get("accepted", False)))
+            status = "ACCEPT" if accepted else f"REJECT({cand.get('rejection_reason') or 'filtered'})"
             lines.append(
                 f"  - [id={cand.get('id')} | {cand.get('domain', 'general')}] "
                 f"{status} · {cand.get('text', '').strip()}{_score_suffix(cand)}"
@@ -717,7 +741,8 @@ def format_agent_entry(entry: RagEntry) -> str:
         lines.append("")
         lines.append(f"Трассировка кандидатов-задач ({len(eval_tasks)}):")
         for cand in eval_tasks[:15]:
-            status = "ACCEPT" if cand.get("accepted") else f"REJECT({cand.get('rejection_reason') or 'filtered'})"
+            accepted = cand.get("task_rejection_reason") is None
+            status = "ACCEPT" if accepted else f"REJECT({cand.get('task_rejection_reason') or 'filtered'})"
             lines.append(
                 f"  - [id={cand.get('id')}] {status} · {cand.get('task', '').strip()}{_score_suffix(cand)}"
             )
@@ -730,35 +755,49 @@ def format_router_entry(entry: RagEntry) -> str:
     lines = [f"[{timestamp}] Запрос: {query}"]
     if entry.router_used:
         lines.append(
-            f"Этап 1 (LLM-роутер): {entry.router_ms:.1f} мс · "
-            f"окно {entry.router_messages_count} сообщ. · "
-            f"~{entry.router_tokens_est}/{entry.router_context_limit} ток."
+            f"Rule Router: {entry.rule_router_ms:.1f} мс · "
+            f"{entry.rule_router_messages_count} сообщ. · "
+            f"~{entry.rule_router_tokens_est} ток."
         )
-        lines.append(f"Режим инъекции во 2-й этап: {entry.injection_mode}")
+        lines.append(f"Сырой ответ Rule Router: {entry.raw_rule_flags!r}")
+        rule_slots = ", ".join(entry.selected_rule_slots) if entry.selected_rule_slots else "нет"
+        lines.append(f"Выбранные правила: [{rule_slots}]")
         lines.append(
-            f"Сырой ответ модели на Этапе 1: {entry.raw_flags!r}"
-            if entry.raw_flags
-            else "Сырой ответ модели на Этапе 1: (пусто)"
+            f"Memory Router: {entry.router_ms:.1f} мс · "
+            f"{entry.memory_router_messages_count} сообщ. · "
+            f"~{entry.memory_router_tokens_est} ток."
         )
-        slots_txt = ", ".join(entry.selected_slots) if entry.selected_slots else "нет"
-        lines.append(f"Разобранные флаги: mem=[{slots_txt}] · -logic={entry.use_logic}")
+        lines.append(f"Сырой ответ Memory Router: {entry.raw_flags!r}")
+        memory_slots = ", ".join(entry.selected_slots) if entry.selected_slots else "нет"
+        lines.append(f"Выбранные воспоминания: [{memory_slots}] · -logic={entry.use_logic}")
+        lines.append(f"Суммарное время двух роутеров: {entry.rule_router_ms + entry.router_ms:.1f} мс")
+        lines.append(f"Режим инъекции в основную модель: {entry.injection_mode}")
     else:
-        lines.append(f"LLM-роутер отключён (прямая подстановка, режим {entry.injection_mode}).")
+        lines.append(f"Оба роутера отключены (прямая подстановка, режим {entry.injection_mode}).")
 
     if entry.error:
         lines.append(f"Ошибка: {entry.error}")
 
     lines.append("")
-    lines.append("=== Что видела модель на Этапе 1 (messages JSON для роутера) ===")
+    lines.append("=== Что видел Rule Router ===")
+    if entry.rule_router_messages:
+        lines.append(
+            json.dumps(_sanitize_messages_for_display(entry.rule_router_messages), ensure_ascii=False, indent=2)
+        )
+    else:
+        lines.append("(Rule Router не вызывался)")
+
+    lines.append("")
+    lines.append("=== Что видел Memory Router ===")
     if entry.router_messages:
         lines.append(
             json.dumps(_sanitize_messages_for_display(entry.router_messages), ensure_ascii=False, indent=2)
         )
     else:
-        lines.append("(роутер не вызывался)")
+        lines.append("(Memory Router не вызывался)")
 
     lines.append("")
-    lines.append("=== Итоговый системный блок, переданный во 2-й этап ===")
+    lines.append("=== Итоговый системный блок, переданный основной модели (3-й вызов) ===")
     lines.append(entry.context or "(ничего не добавлено — обычный диалог)")
     return "\n".join(lines)
 
@@ -771,15 +810,23 @@ def append_rag_log_file(entry: RagEntry) -> None:
         "rules_ms": entry.rules_ms,
         "router_used": entry.router_used,
         "router_ms": entry.router_ms,
+        "rule_router_ms": entry.rule_router_ms,
         "router_messages_count": entry.router_messages_count,
         "router_tokens_est": entry.router_tokens_est,
+        "rule_router_messages_count": entry.rule_router_messages_count,
+        "memory_router_messages_count": entry.memory_router_messages_count,
+        "rule_router_tokens_est": entry.rule_router_tokens_est,
+        "memory_router_tokens_est": entry.memory_router_tokens_est,
         "router_context_limit": entry.router_context_limit,
         "injection_mode": entry.injection_mode,
         "raw_flags": entry.raw_flags,
+        "raw_rule_flags": entry.raw_rule_flags,
         "selected_slots": entry.selected_slots,
+        "selected_rule_slots": entry.selected_rule_slots,
         "use_logic": entry.use_logic,
         "error": entry.error,
         "pool": entry.pool,
+        "rule_pool": entry.rule_pool,
         "rules": entry.rules,
         "facts": entry.facts,
         "tasks": entry.tasks,
@@ -842,8 +889,8 @@ class AppSettings:
     rules_pool_limit: int = 4
     router_temperature: float = 0.0
     router_enable_thinking: bool = False
-    router_context_tokens: int = 5000
-    router_max_messages: int = 6
+    router_context_tokens: int = 8000
+    router_max_messages: int = 12
     memory_injection_mode: str = "after_user"
     image_max_side: int = MAX_IMAGE_SIDE
 
@@ -1501,7 +1548,7 @@ class RagWorker(QThread):
 
 
 class ChatWorker(QThread):
-    """Runs Stage-1 LLM router (if enabled) + Stage-2 streaming reply."""
+    """Runs the independent rule and memory routers, then streams the main reply."""
 
     stage_changed = Signal(str)
     routed = Signal(object)
@@ -1517,8 +1564,10 @@ class ChatWorker(QThread):
         settings: LlamaSettings,
         base_messages: list[dict],
         *,
-        router_messages: list[dict] | None = None,
-        router_pool: list[dict] | None = None,
+        rule_router_messages: list[dict] | None = None,
+        rule_router_pool: list[dict] | None = None,
+        memory_router_messages: list[dict] | None = None,
+        memory_router_pool: list[dict] | None = None,
         router_temperature: float = 0.0,
         router_enable_thinking: bool = False,
         router_max_tokens: int = 48,
@@ -1529,8 +1578,10 @@ class ChatWorker(QThread):
         super().__init__(parent)
         self.settings = settings
         self.base_messages = base_messages
-        self.router_messages = router_messages
-        self.router_pool = router_pool or []
+        self.rule_router_messages = rule_router_messages
+        self.rule_router_pool = rule_router_pool or []
+        self.memory_router_messages = memory_router_messages
+        self.memory_router_pool = memory_router_pool or []
         self.router_temperature = float(router_temperature)
         self.router_enable_thinking = bool(router_enable_thinking)
         self.router_max_tokens = int(router_max_tokens)
@@ -1558,36 +1609,75 @@ class ChatWorker(QThread):
         reasoning: list[str] = []
         try:
             turn_injection = self.direct_context
-            if self.router_messages is not None:
-                if self._cancel.is_set():
-                    raise LlamaCppCancelled("Генерация остановлена")
-                self.stage_changed.emit("Отбираю контекст")
-                t_route = time.perf_counter()
+            use_routers = (
+                self.rule_router_messages is not None
+                or self.memory_router_messages is not None
+            )
+            if use_routers:
                 router_client = LlamaCppClient(self.settings)
                 self._set_active_client(router_client)
-                raw_flags = router_client.complete_chat(
-                    self.router_messages,
-                    max_tokens=self.router_max_tokens,
-                    temperature=self.router_temperature,
-                    enable_thinking=self.router_enable_thinking,
-                )
-                router_ms = round((time.perf_counter() - t_route) * 1000.0, 1)
-                selected_items, selected_slots, use_logic = parse_router_flags(
-                    raw_flags, self.router_pool
-                )
+
+                raw_rule_flags = ""
+                raw_memory_flags = ""
+                rule_router_ms = 0.0
+                memory_router_ms = 0.0
+                selected_rules: list[dict] = []
+                selected_rule_slots: list[str] = []
+                selected_memory: list[dict] = []
+                selected_memory_slots: list[str] = []
+                use_logic = False
+
+                if self.rule_router_messages is not None:
+                    if self._cancel.is_set():
+                        raise LlamaCppCancelled("Генерация остановлена")
+                    self.stage_changed.emit("Отбираю правила")
+                    t_rule = time.perf_counter()
+                    raw_rule_flags = router_client.complete_chat(
+                        self.rule_router_messages,
+                        max_tokens=self.router_max_tokens,
+                        temperature=self.router_temperature,
+                        enable_thinking=self.router_enable_thinking,
+                    )
+                    rule_router_ms = round((time.perf_counter() - t_rule) * 1000.0, 1)
+                    selected_rules, selected_rule_slots = parse_rule_router_flags(
+                        raw_rule_flags, self.rule_router_pool
+                    )
+
+                if self.memory_router_messages is not None:
+                    if self._cancel.is_set():
+                        raise LlamaCppCancelled("Генерация остановлена")
+                    self.stage_changed.emit("Отбираю воспоминания")
+                    t_memory = time.perf_counter()
+                    raw_memory_flags = router_client.complete_chat(
+                        self.memory_router_messages,
+                        max_tokens=self.router_max_tokens,
+                        temperature=self.router_temperature,
+                        enable_thinking=self.router_enable_thinking,
+                    )
+                    memory_router_ms = round((time.perf_counter() - t_memory) * 1000.0, 1)
+                    selected_memory, selected_memory_slots, use_logic = parse_memory_router_flags(
+                        raw_memory_flags, self.memory_router_pool
+                    )
+
                 turn_injection, sel_facts, sel_tasks, sel_rules = build_routed_context(
-                    selected_items, use_logic
+                    selected_memory,
+                    use_logic,
+                    rule_items=selected_rules,
                 )
                 self.routed.emit({
-                    "selected_slots": selected_slots,
+                    "selected_slots": selected_memory_slots,
+                    "selected_rule_slots": selected_rule_slots,
                     "use_logic": use_logic,
-                    "raw_flags": raw_flags,
-                    "router_ms": router_ms,
+                    "raw_flags": raw_memory_flags,
+                    "raw_rule_flags": raw_rule_flags,
+                    "router_ms": memory_router_ms,
+                    "rule_router_ms": rule_router_ms,
                     "facts": sel_facts,
                     "tasks": sel_tasks,
                     "rules": sel_rules,
                     "context": turn_injection,
-                    "router_messages": self.router_messages,
+                    "router_messages": self.memory_router_messages,
+                    "rule_router_messages": self.rule_router_messages,
                 })
 
             if self._cancel.is_set():
@@ -2088,8 +2178,12 @@ class LogViewerPage(QWidget):
         if entry.error:
             summary = f"{stamp} · ОШИБКА"
         elif entry.router_used:
-            sel = ",".join(entry.selected_slots) if entry.selected_slots else "none"
-            summary = f"{stamp} · {sel} ({entry.router_ms:.0f}мс)"
+            rule_sel = ",".join(entry.selected_rule_slots) if entry.selected_rule_slots else "none"
+            memory_sel = ",".join(entry.selected_slots) if entry.selected_slots else "none"
+            summary = (
+                f"{stamp} · R:{rule_sel} M:{memory_sel} "
+                f"({entry.rule_router_ms + entry.router_ms:.0f}мс)"
+            )
         else:
             summary = f"{stamp} · {entry.latency_ms:.0f}мс"
         item = QListWidgetItem(f"{summary}\n{snippet}")
@@ -2504,7 +2598,7 @@ class SettingsPage(QWidget):
             max(0, self.inject_mode_combo.findData(settings.memory_injection_mode))
         )
 
-        self.router_check = QCheckBox("Включить LLM-роутер (-mem№ / -logic)")
+        self.router_check = QCheckBox("Включить LLM-роутер (-mem№ / -yi<ID> / -logic)")
         self.router_check.setChecked(settings.enable_router)
 
         self.router_temp_spin = QDoubleSpinBox()
@@ -2526,7 +2620,7 @@ class SettingsPage(QWidget):
         self.router_msgs_spin.setSingleStep(1)
         self.router_msgs_spin.setValue(settings.router_max_messages)
         self.router_msgs_spin.setToolTip(
-            "6 = system + 5 последних реплик (user/assistant/user/assistant/user)"
+            "12 = system + до 10 предыдущих реплик + текущий запрос (до 5 пар user/assistant)"
         )
 
         self.pool_spin = QSpinBox()
@@ -3290,7 +3384,17 @@ class MainWindow(QMainWindow):
             self._pending_rag_id = None
             self._pending_rag_query = ""
             output_reserve = 256 if self.settings.router_enable_thinking else 48
-            router_messages = build_router_messages(
+            rule_router_messages = build_router_messages(
+                self._messages,
+                text,
+                [],
+                max_total_messages=self.settings.router_max_messages,
+                max_context_tokens=self.settings.router_context_tokens,
+                output_reserve=output_reserve,
+                system_prompt=RULE_ROUTER_SYSTEM_PROMPT,
+                candidate_title="Кандидаты правил",
+            )
+            memory_router_messages = build_router_messages(
                 self._messages,
                 text,
                 [],
@@ -3303,16 +3407,30 @@ class MainWindow(QMainWindow):
                 query=text,
                 latency_ms=0.0,
                 pool=[],
+                rule_pool=[],
                 router_used=True,
-                router_messages_count=len(router_messages),
-                router_tokens_est=estimate_messages_tokens(router_messages),
+                router_messages_count=len(rule_router_messages) + len(memory_router_messages),
+                router_tokens_est=(
+                    estimate_messages_tokens(rule_router_messages)
+                    + estimate_messages_tokens(memory_router_messages)
+                ),
+                rule_router_messages_count=len(rule_router_messages),
+                memory_router_messages_count=len(memory_router_messages),
+                rule_router_tokens_est=estimate_messages_tokens(rule_router_messages),
+                memory_router_tokens_est=estimate_messages_tokens(memory_router_messages),
                 router_context_limit=int(self.settings.router_context_tokens),
                 injection_mode=self.settings.memory_injection_mode,
                 embeddings=self._rag_detail,
-                router_messages=router_messages,
+                router_messages=memory_router_messages,
+                rule_router_messages=rule_router_messages,
             )
             self._assistant_bubble.set_typing_prefix("Отбираю контекст")
-            self._start_generation(router_messages=router_messages, router_pool=[])
+            self._start_generation(
+                rule_router_messages=rule_router_messages,
+                rule_router_pool=[],
+                memory_router_messages=memory_router_messages,
+                memory_router_pool=[],
+            )
             return
 
         self._pending_rag_id = None
@@ -3341,42 +3459,65 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             rules_ms = 0.0
 
-        pool = [] if error else collect_router_pool(
+        rule_pool, memory_pool = ([], []) if error else collect_router_pools(
             result, limit=pool_limit, rules_limit=rules_limit
         )
 
         if use_router:
             output_reserve = 256 if self.settings.router_enable_thinking else 48
-            router_messages = build_router_messages(
+            rule_router_messages = build_router_messages(
                 self._messages,
                 query,
-                pool,
+                rule_pool,
+                max_total_messages=self.settings.router_max_messages,
+                max_context_tokens=self.settings.router_context_tokens,
+                output_reserve=output_reserve,
+                system_prompt=RULE_ROUTER_SYSTEM_PROMPT,
+                candidate_title="Кандидаты правил",
+            )
+            memory_router_messages = build_router_messages(
+                self._messages,
+                query,
+                memory_pool,
                 max_total_messages=self.settings.router_max_messages,
                 max_context_tokens=self.settings.router_context_tokens,
                 output_reserve=output_reserve,
             )
+            rule_router_tokens = estimate_messages_tokens(rule_router_messages)
+            memory_router_tokens = estimate_messages_tokens(memory_router_messages)
             self._pending_rag_entry = RagEntry(
                 created=datetime.now(),
                 query=query,
                 latency_ms=latency_ms,
                 rules_ms=rules_ms,
-                pool=pool,
+                pool=memory_pool,
+                rule_pool=rule_pool,
                 router_used=True,
-                router_messages_count=len(router_messages),
-                router_tokens_est=estimate_messages_tokens(router_messages),
+                router_messages_count=len(rule_router_messages) + len(memory_router_messages),
+                router_tokens_est=rule_router_tokens + memory_router_tokens,
+                rule_router_messages_count=len(rule_router_messages),
+                memory_router_messages_count=len(memory_router_messages),
+                rule_router_tokens_est=rule_router_tokens,
+                memory_router_tokens_est=memory_router_tokens,
                 router_context_limit=int(self.settings.router_context_tokens),
                 injection_mode=self.settings.memory_injection_mode,
                 embeddings=self._rag_detail,
                 error=error,
                 agent_result=result,
-                router_messages=router_messages,
+                router_messages=memory_router_messages,
+                rule_router_messages=rule_router_messages,
             )
             if self._assistant_bubble is not None:
                 if error:
                     self._assistant_bubble.set_typing_prefix("Память недоступна — проверяю логику")
                 else:
-                    self._assistant_bubble.set_typing_prefix("Отбираю контекст")
-            self._start_generation(router_messages=router_messages, router_pool=pool)
+                    self._assistant_bubble.set_typing_prefix("Отбираю правила")
+            self._start_generation(
+                rule_router_messages=rule_router_messages,
+                rule_router_pool=rule_pool,
+                memory_router_messages=memory_router_messages,
+                memory_router_pool=memory_pool,
+            )
             return
 
         context = ""
@@ -3394,7 +3535,8 @@ class MainWindow(QMainWindow):
             facts=facts,
             tasks=tasks,
             rules=rules,
-            pool=pool,
+            pool=memory_pool,
+            rule_pool=rule_pool,
             router_used=False,
             injection_mode=self.settings.memory_injection_mode,
             context=context,
@@ -3420,8 +3562,10 @@ class MainWindow(QMainWindow):
         self,
         *,
         direct_context: str = "",
-        router_messages: list[dict] | None = None,
-        router_pool: list[dict] | None = None,
+        rule_router_messages: list[dict] | None = None,
+        rule_router_pool: list[dict] | None = None,
+        memory_router_messages: list[dict] | None = None,
+        memory_router_pool: list[dict] | None = None,
     ) -> None:
         if self._shutdown:
             return
@@ -3444,8 +3588,10 @@ class MainWindow(QMainWindow):
         worker = ChatWorker(
             llama_settings,
             list(self._messages),
-            router_messages=router_messages,
-            router_pool=router_pool,
+            rule_router_messages=rule_router_messages,
+            rule_router_pool=rule_router_pool,
+            memory_router_messages=memory_router_messages,
+            memory_router_pool=memory_router_pool,
             router_temperature=self.settings.router_temperature,
             router_enable_thinking=self.settings.router_enable_thinking,
             router_max_tokens=router_max_tokens,
@@ -3488,9 +3634,12 @@ class MainWindow(QMainWindow):
             return
         data = info if isinstance(info, dict) else {}
         selected_slots = list(data.get("selected_slots") or [])
+        selected_rule_slots = list(data.get("selected_rule_slots") or [])
         use_logic = bool(data.get("use_logic", False))
         raw_flags = str(data.get("raw_flags") or "")
+        raw_rule_flags = str(data.get("raw_rule_flags") or "")
         router_ms = float(data.get("router_ms") or 0.0)
+        rule_router_ms = float(data.get("rule_router_ms") or 0.0)
         facts = list(data.get("facts") or [])
         tasks = list(data.get("tasks") or [])
         rules = list(data.get("rules") or [])
@@ -3498,12 +3647,17 @@ class MainWindow(QMainWindow):
 
         entry = self._pending_rag_entry
         pool_size = 0
+        rule_pool_size = 0
         if entry is not None:
             pool_size = len(entry.pool)
+            rule_pool_size = len(entry.rule_pool)
             entry.selected_slots = selected_slots
+            entry.selected_rule_slots = selected_rule_slots
             entry.use_logic = use_logic
             entry.raw_flags = raw_flags
+            entry.raw_rule_flags = raw_rule_flags
             entry.router_ms = router_ms
+            entry.rule_router_ms = rule_router_ms
             entry.facts = facts
             entry.tasks = tasks
             entry.rules = rules
@@ -3515,7 +3669,9 @@ class MainWindow(QMainWindow):
                 tasks,
                 rules=rules,
                 pool_size=pool_size,
+                rule_pool_size=rule_pool_size,
                 selected_slots=selected_slots,
+                selected_rule_slots=selected_rule_slots,
                 use_logic=use_logic,
                 router_used=True,
             )

@@ -546,70 +546,83 @@ class LlamaCppClient:
 
 # Strictly static prefix across turns so llama.cpp keeps the router system
 # prompt in its KV prefix cache.
-ROUTER_SYSTEM_PROMPT = """Ты — быстрый маршрутизатор памяти, правил и режима рассуждений.
-Твоя единственная задача — выбрать ВСЕ подходящие флаги для ответа на последний запрос пользователя.
+MEMORY_ROUTER_SYSTEM_PROMPT = """You are a lightweight personal-memory selection router.
+Select records only for the latest user request. Use recent dialogue to resolve references.
 
-Правила вывода:
-1. Выводи ТОЛЬКО флаги (каждый на новой строке или через пробел), без рассуждений, комментариев и пояснений.
-2. Ориентируйся на предыдущие сообщения диалога для понимания контекста (местоимения, тема), но флаги выбирай именно для последнего сообщения пользователя.
-3. Пиши -memN для КАЖДОГО номера записи или [правило], которая относится к последнему запросу или задаёт ограничение на ответ.
-4. Если по теме вопроса в кандидатах есть НЕСКОЛЬКО подходящих записей (например, два питомца, несколько фактов на одну тему или правило + факт), обязательно перечисли ВСЕ подходящие -memN (например -mem1 и -mem3), не останавливайся на первом совпадении даже если вопрос задан в единственном числе.
-5. Записи с пометкой [факт о user] описывают пользователя (user), а НЕ тебя (ассистента). Местоимения «я», «у меня», «мой» в таких записях относятся к пользователю. Если пользователь спрашивает о тебе («расскажи о себе», «кто ты», «что ты любишь»), НЕ выбирай [факт о user].
-6. Добавь -logic, если последний запрос содержит логическую задачу, головоломку, подсчёт, проверку ограничений или условия, которые могут отличаться от классической формулировки.
-7. Если ни одна запись памяти/правил не подходит и задача на логику не ставится, выведи только -none.
+AVAILABLE FLAGS:
+-memN — select memory candidate N because it is needed to answer the request.
+-logic — request strict step-by-step checking when the task has important constraints, changed conditions, spatial relations, or possible contradictions.
+-none — no memory record is relevant or needed.
 
-Примеры:
-[Последний запрос пользователя]
-Как зовут моего питомца?
+OUTPUT:
+Return only flags, one per line. Do not explain your choice.
+Use -none only when no candidate can answer or materially support the latest request.
+Never select a rule: this router receives personal facts and saved tasks only.
 
-[Кандидаты памяти]
-mem1: [факт о user] У меня дома живёт собака Рекс
-mem2: [факт о user] В коридоре стоит зелёный шкаф
-mem3: [факт о user] У меня также живёт собака Бим
+SELECTION RULES:
+1. For a direct question asking to recall a personal fact, select the candidate that states that fact.
+2. Questions such as "Помнишь, как зовут мою кошку?", "Как меня зовут?" and "Что я тебе рассказывал о ...?" are explicit recall requests.
+3. If one candidate directly answers a recall question, you MUST select it. Do not return -none.
+4. Match the requested detail, not merely the topic. A question about a pet's name needs the name record, not an unrelated event involving the pet.
+5. Select multiple candidates only when multiple records are genuinely needed to answer the request.
+6. Do not select a record based on topical similarity alone.
+7. For saved tasks, select a task only when its problem and important conditions match the current request.
+8. Personal facts describe the user, not the assistant.
+9. Use the recent dialogue to resolve references, but do not suppress a record that is needed to answer a direct recall question.
 
-Выбери только флаги:
+EXAMPLE:
+Latest request: "Помнишь, как зовут мою кошку?"
+Candidates:
+mem1 [DB=memory ID=42 TYPE=fact]: Мою кошку зовут Луна.
+mem2 [DB=memory ID=43 TYPE=fact]: Кошка пролила кофе.
+Correct output:
 -mem1
--mem3
 
-[Последний запрос пользователя]
-Расскажи о себе, кто ты?
+EXAMPLE 2:
+Latest request: "Как меня зовут?"
+Candidates:
+mem1 [DB=memory ID=42 TYPE=fact]: Мою кошку зовут Луна.
+mem2 [DB=memory ID=43 TYPE=fact]: Меня зовут Алекс.
+Correct output:
+-mem2
 
-[Кандидаты памяти]
-mem1: [факт о user] У меня дома живёт собака Рекс
-mem2: [факт о user] Я люблю зелёный чай
+Return -none only when the candidate list contains no relevant answer or useful record.
+"""
 
-Выбери только флаги:
+RULE_ROUTER_SYSTEM_PROMPT = """You are a rule-selection router.
+You receive only candidate rules. Decide which rules actually govern the latest user request.
+
+AVAILABLE FLAGS:
+-ruleN — select rule candidate N because its instructions apply to the current request.
+-none — no candidate rule applies.
+
+OUTPUT:
+Return only flags, one per line. Do not explain your choice.
+Select the minimum set of rules needed. Never select a rule merely because its topic resembles words in the request.
+
+RULE SELECTION:
+1. A rule is relevant only when following it changes, constrains, or directly governs how the assistant should handle the current request.
+2. A description of the assistant's memory system is not relevant to every question that happens to ask the assistant to remember something.
+3. Do not select rules about memory architecture when the user asks for a personal fact such as a pet's name or the user's name.
+4. Select a rule about memory architecture when the user asks how the assistant's memory works or asks about that system.
+5. If no rule's instruction applies, return -none.
+
+EXAMPLE:
+Latest request: "Помнишь, как зовут мою кошку?"
+Candidate:
+rule1 [DB=rules ID=1 TYPE=rule]: Это правило объясняет устройство системы памяти.
+Correct output:
 -none
 
-[Последний запрос пользователя]
-Помоги поправить код в моём проекте на Python
+Latest request: "Расскажи, как работает твоя система памяти."
+Same candidate:
+rule1 [DB=rules ID=1 TYPE=rule]: Это правило объясняет устройство системы памяти.
+Correct output:
+-rule1
+"""
 
-[Кандидаты памяти]
-mem1: [правило] Не пиши и не исправляй код, вежливо отказывай в кодинге
-mem2: [факт о user] У меня дома живёт кот Барсик
-
-Выбери только флаги:
--mem1
-
-[Последний запрос пользователя]
-Перевези объекты через реку при новом условии: хищник не трогает травоядного.
-
-[Кандидаты памяти]
-mem1: [задача] Переправа через реку -> Лодка вмещает только одного пассажира
-mem2: [факт о user] У меня есть велосипед
-
-Выбери только флаги:
--mem1
--logic
-
-[Последний запрос пользователя]
-Привет, как дела?
-
-[Кандидаты памяти]
-mem1: [факт о user] Я люблю зелёный чай
-
-Выбери только флаги:
--none"""
+# Backward-compatible name for callers that use the default memory router prompt.
+ROUTER_SYSTEM_PROMPT = MEMORY_ROUTER_SYSTEM_PROMPT
 
 LOGIC_INJECTION_PROMPT = """[Режим строгой проверки условий (-logic)]
 Перед ответом строго следуй этим правилам:
@@ -617,7 +630,8 @@ LOGIC_INJECTION_PROMPT = """[Режим строгой проверки усло
 2. Явно выпиши все объекты, числа, роли, запреты и разрешённые действия из текущего вопроса.
 3. Проверь шаг за шагом, не изменились ли ограничения (кто кого трогает, вместимость, порядок действий, особые исключения), и убедись, что решение соблюдает именно текущие условия."""
 
-_ROUTER_FLAG_RE = re.compile(r"-(?:mem(\d+)|logic|none)\b", re.IGNORECASE)
+_MEMORY_ROUTER_FLAG_RE = re.compile(r"-(?:mem(?P<mem>\d+)|logic|none)\b", re.IGNORECASE)
+_RULE_ROUTER_FLAG_RE = re.compile(r"-(?:rule(?P<rule>\d+)|none)\b", re.IGNORECASE)
 
 
 def is_rule_item(item: dict) -> bool:
@@ -693,78 +707,63 @@ def _collect_rag_tasks(result: dict) -> list[dict]:
     return ordered
 
 
-def collect_router_pool(
+def _assign_router_slots(items: list[dict], prefix: str) -> list[dict]:
+    return [
+        {**item, "slot": f"{prefix}{idx}"}
+        for idx, item in enumerate(items, 1)
+    ]
+
+
+def collect_router_pools(
     result: dict,
     limit: int = 10,
     rules_limit: int = 4,
-) -> list[dict]:
-    """Extract normalized mem1..memK slots from dual-DB / UnifiedAgent output."""
+) -> tuple[list[dict], list[dict]]:
+    """Return completely separate rule and personal-memory candidate pools."""
     raw_pool = result.get("router_pool")
+    rules_items: list[dict] = []
+    memory_items: list[dict] = []
+
     if isinstance(raw_pool, list) and raw_pool:
-        rules_items: list[dict] = []
-        mem_items: list[dict] = []
         for item in raw_pool:
             if not isinstance(item, dict):
                 continue
             if is_rule_item(item):
                 if len(rules_items) < max(1, int(rules_limit)):
                     rules_items.append(item)
-            elif len(mem_items) < max(1, int(limit)):
-                mem_items.append(item)
-        combined = [*rules_items, *mem_items]
-        return [
-            {**item, "slot": f"mem{idx}"}
-            for idx, item in enumerate(combined, 1)
-        ]
+            elif len(memory_items) < max(1, int(limit)):
+                memory_items.append(item)
+    else:
+        rules_items = _collect_rag_rules(result)[:max(1, int(rules_limit))]
+        seen_memory: set[tuple[str, str]] = set()
+        for item in _collect_rag_facts(result):
+            key = ("fact", str(item.get("id")))
+            if key not in seen_memory:
+                seen_memory.add(key)
+                memory_items.append({**item, "kind": "fact", "source_db": "memory"})
+        for item in _collect_rag_tasks(result):
+            key = ("task", str(item.get("id")))
+            if key not in seen_memory:
+                seen_memory.add(key)
+                memory_items.append({**item, "kind": "task", "source_db": "memory"})
+        memory_items = memory_items[:max(1, int(limit))]
 
-    # Backward-compatible fallback if user has an older agent.py without router_pool.
-    fallback: list[dict] = []
-    for item in _collect_rag_rules(result)[: max(1, int(rules_limit))]:
-        fallback.append({
-            "kind": "fact",
-            "source_db": item.get("source_db", "rules"),
-            "id": item.get("id"),
-            "text": str(item.get("text") or "").strip(),
-            "domain": "rule",
-            "score": item.get("score", 0.0),
-            "energy": item.get("energy", 0.0),
-            "tone": item.get("tone", 0.0),
-            "match_basis": item.get("match_basis", "none"),
-        })
-    mem_fallback: list[dict] = []
-    for item in _collect_rag_facts(result):
-        mem_fallback.append({
-            "kind": "fact",
-            "source_db": "memory",
-            "id": item.get("id"),
-            "text": str(item.get("text") or "").strip(),
-            "domain": "general",
-            "score": item.get("score", 0.0),
-            "energy": item.get("energy", 0.0),
-            "tone": item.get("tone", 0.0),
-            "match_basis": item.get("match_basis", "none"),
-        })
-    for item in _collect_rag_tasks(result):
-        task = str(item.get("task") or "").strip()
-        sol = str(item.get("solution") or "").strip()
-        mem_fallback.append({
-            "kind": "task",
-            "source_db": "memory",
-            "id": item.get("id"),
-            "task": task,
-            "solution": sol,
-            "text": f"{task} -> {sol}" if sol else task,
-            "domain": "general",
-            "score": item.get("score", 0.0),
-            "energy": item.get("energy", 0.0),
-            "tone": item.get("tone", 0.0),
-            "match_basis": item.get("task_match_mode", "features"),
-        })
-    combined_fallback = [*fallback, *mem_fallback[: max(1, int(limit))]]
-    return [
-        {**item, "slot": f"mem{idx}"}
-        for idx, item in enumerate(combined_fallback, 1)
-    ]
+    return (
+        _assign_router_slots(rules_items, "rule"),
+        _assign_router_slots(memory_items, "mem"),
+    )
+
+
+def collect_router_pool(
+    result: dict,
+    limit: int = 10,
+    rules_limit: int = 4,
+) -> list[dict]:
+    """Compatibility wrapper returning only the personal-memory pool."""
+    _, memory_pool = collect_router_pools(
+        result, limit=limit, rules_limit=rules_limit
+    )
+    return memory_pool
 
 
 def _extract_plain_text(content) -> str:
@@ -809,26 +808,31 @@ def _format_router_final_user(
     *,
     query_limit: int = 2400,
     candidate_limit: int = 240,
+    candidate_title: str = "Кандидаты памяти",
 ) -> str:
     lines: list[str] = [
         "[Последний запрос пользователя]",
         _clip_line(current_query, query_limit),
         "",
-        "[Кандидаты памяти]",
+        candidate_title,
     ]
     if pool:
         for item in pool:
             slot = str(item.get("slot") or "")
+            source_db = str(item.get("source_db") or "unknown").strip().lower()
+            record_id = item.get("id")
+            kind = "rule" if is_rule_item(item) else str(item.get("kind") or "fact").strip().lower()
+            metadata = f"[DB={source_db} ID={record_id if record_id is not None else '?'} TYPE={kind}]"
             if is_rule_item(item):
-                body = f"[правило] {_clip_line(str(item.get('text') or ''), candidate_limit)}"
+                body = f"[rule] {_clip_line(str(item.get('text') or ''), candidate_limit)}"
             elif item.get("kind") == "task":
                 task_len = max(48, candidate_limit // 2)
                 task = _clip_line(str(item.get("task") or ""), task_len)
                 sol = _clip_line(str(item.get("solution") or ""), task_len)
-                body = f"[задача] {task} -> {sol}" if sol else task
+                body = f"[task] {task} -> {sol}" if sol else task
             else:
-                body = f"[факт о user] {_clip_line(str(item.get('text') or ''), candidate_limit)}"
-            lines.append(f"{slot}: {body}")
+                body = f"[user fact] {_clip_line(str(item.get('text') or ''), candidate_limit)}"
+            lines.append(f"{slot} {metadata}: {body}")
     else:
         lines.append("(нет подходящих записей)")
 
@@ -842,19 +846,21 @@ def build_router_messages(
     current_query: str,
     pool: list[dict],
     *,
-    max_total_messages: int = 6,
-    max_context_tokens: int = 5000,
+    max_total_messages: int = 12,
+    max_context_tokens: int = 8000,
     output_reserve: int = 48,
+    system_prompt: str = MEMORY_ROUTER_SYSTEM_PROMPT,
+    candidate_title: str = "Кандидаты памяти",
 ) -> list[dict]:
     """Build KV-cache friendly multi-turn router messages within token budget.
 
-    Layout (when history is present and max_total_messages=6):
-        [system, user, assistant, user, assistant, user(query + mem1..memK)]
+    Layout with max_total_messages=12:
+        [system, up to 10 prior user/assistant messages, user(query + candidates)]
     Strictly maintains alternating user/assistant roles after system for Gemma 4.
     """
-    sys_msg = {"role": "system", "content": ROUTER_SYSTEM_PROMPT}
+    sys_msg = {"role": "system", "content": system_prompt}
     total_budget = max(512, int(max_context_tokens)) - max(16, int(output_reserve))
-    sys_cost = 6 + estimate_text_tokens(ROUTER_SYSTEM_PROMPT)
+    sys_cost = 6 + estimate_text_tokens(system_prompt)
     remaining_budget = max(128, total_budget - sys_cost - 4)
 
     active_pool = list(pool)
@@ -865,6 +871,7 @@ def build_router_messages(
         active_pool,
         query_limit=query_cap,
         candidate_limit=cand_cap,
+        candidate_title=candidate_title,
     )
     while (6 + estimate_text_tokens(final_user_text)) > remaining_budget:
         if cand_cap > 90:
@@ -882,6 +889,7 @@ def build_router_messages(
             active_pool,
             query_limit=query_cap,
             candidate_limit=cand_cap,
+            candidate_title=candidate_title,
         )
 
     history_budget = max(0, remaining_budget - (6 + estimate_text_tokens(final_user_text)))
@@ -934,23 +942,20 @@ def build_router_messages(
     ]
 
 
-def parse_router_flags(
+def parse_memory_router_flags(
     raw_output: str,
     pool: list[dict],
 ) -> tuple[list[dict], list[str], bool]:
-    """Parse -memN and -logic flags strictly against the actual candidate pool."""
+    """Parse memory selection and logic flags against the memory-only candidate pool."""
     selected_indices: list[int] = []
     seen_indices: set[int] = set()
     use_logic = False
 
-    for match in _ROUTER_FLAG_RE.finditer(raw_output or ""):
-        mem_group = match.group(1)
+    for match in _MEMORY_ROUTER_FLAG_RE.finditer(raw_output or ""):
+        mem_group = match.group("mem")
         token_low = match.group(0).lower()
         if mem_group is not None:
-            try:
-                idx = int(mem_group)
-            except ValueError:
-                continue
+            idx = int(mem_group)
             if 1 <= idx <= len(pool) and idx not in seen_indices:
                 seen_indices.add(idx)
                 selected_indices.append(idx)
@@ -958,8 +963,44 @@ def parse_router_flags(
             use_logic = True
 
     selected_items = [pool[idx - 1] for idx in selected_indices]
-    selected_slots = [str(pool[idx - 1].get("slot") or f"mem{idx}") for idx in selected_indices]
+    selected_slots = [
+        str(pool[idx - 1].get("slot") or f"mem{idx}")
+        for idx in selected_indices
+    ]
     return selected_items, selected_slots, use_logic
+
+
+def parse_rule_router_flags(
+    raw_output: str,
+    pool: list[dict],
+) -> tuple[list[dict], list[str]]:
+    """Parse rule selection flags against the rule-only candidate pool."""
+    selected_indices: list[int] = []
+    seen_indices: set[int] = set()
+
+    for match in _RULE_ROUTER_FLAG_RE.finditer(raw_output or ""):
+        rule_group = match.group("rule")
+        if rule_group is None:
+            continue
+        idx = int(rule_group)
+        if 1 <= idx <= len(pool) and idx not in seen_indices:
+            seen_indices.add(idx)
+            selected_indices.append(idx)
+
+    selected_items = [pool[idx - 1] for idx in selected_indices]
+    selected_slots = [
+        str(pool[idx - 1].get("slot") or f"rule{idx}")
+        for idx in selected_indices
+    ]
+    return selected_items, selected_slots
+
+
+def parse_router_flags(
+    raw_output: str,
+    pool: list[dict],
+) -> tuple[list[dict], list[str], bool]:
+    """Backward-compatible alias for the memory-router parser."""
+    return parse_memory_router_flags(raw_output, pool)
 
 
 def _append_fact_sections(lines: list[str], facts: list[dict]) -> None:
@@ -1018,24 +1059,26 @@ def format_memory_context(
 def build_routed_context(
     selected_items: list[dict],
     use_logic: bool,
+    rule_items: list[dict] | None = None,
 ) -> tuple[str, list[dict], list[dict], list[dict]]:
-    """Build final system context from router-selected rules, memN items, and -logic."""
-    rules = [item for item in selected_items if is_rule_item(item)]
-    tasks = [
-        item for item in selected_items
-        if not is_rule_item(item) and item.get("kind") == "task"
+    """Build the final context from independently selected rules and memory records."""
+    rules = [
+        item for item in (rule_items or [])
+        if is_rule_item(item)
     ]
-    facts = [
-        item for item in selected_items
-        if not is_rule_item(item) and item.get("kind") != "task"
-    ]
+    # Retain compatibility with older callers that supplied one mixed selection.
+    if rule_items is None:
+        rules = [item for item in selected_items if is_rule_item(item)]
+
+    memory_items = [item for item in selected_items if not is_rule_item(item)]
+    tasks = [item for item in memory_items if item.get("kind") == "task"]
+    facts = [item for item in memory_items if item.get("kind") != "task"]
 
     blocks: list[str] = []
     if rules:
         rule_lines = [
             "[Обязательные правила]",
-            "Строго соблюдай эти правила при ответе на текущий запрос "
-            "(приоритет выше обычных сведений):",
+            "Строго соблюдай эти правила при ответе на текущий запрос (приоритет выше обычных сведений):",
         ]
         for item in rules:
             rule_lines.append(f"- {str(item.get('text') or '').strip()}")
@@ -1051,7 +1094,7 @@ def build_routed_context(
             _append_fact_sections(lines, facts)
         if tasks:
             lines.append("")
-            lines.append("Релевантные правила и примеры:")
+            lines.append("Релевантные задачи и решения:")
             for item in tasks:
                 lines.append(f"- Задача: {str(item.get('task') or '').strip()}")
                 lines.append(f"  Решение: {str(item.get('solution') or '').strip()}")
